@@ -3,7 +3,8 @@ use crate::input::{ControlAction, InputController};
 use crate::parser::TimerParser;
 use crate::template::TemplateStorage;
 use crate::timer::IntervalSession;
-use crate::ui::Renderer;
+use crate::ui::{InputMode, InputPrompt, Renderer};
+use std::collections::BTreeMap;
 
 /// Top-level application object composing storage, parser, audio player, and renderer.
 pub struct TimerApp {
@@ -30,7 +31,9 @@ impl TimerApp {
 
     pub fn run(&mut self, args: &[String]) -> Result<(), String> {
         if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-            Self::print_usage();
+            self.renderer
+                .render_help()
+                .map_err(|e| format!("Failed to render help: {e}"))?;
             return Ok(());
         }
 
@@ -67,7 +70,6 @@ impl TimerApp {
                 return Err("No timer sequence provided for --save-template".to_string());
             }
 
-            // Validate syntax before saving.
             self.parser
                 .parse_sequence(&raw_input)
                 .map_err(|e| format!("Invalid template syntax: {e}"))?;
@@ -91,26 +93,27 @@ impl TimerApp {
             .parse_sequence(&expanded)
             .map_err(|e| format!("Error parsing: {e}"))?;
 
-        self.run_session(IntervalSession::new(specs))
+        self.run_session(IntervalSession::new(specs), &templates)
     }
 
-    fn run_session(&mut self, mut session: IntervalSession) -> Result<(), String> {
-        let input = InputController::acquire()
+    fn run_session(
+        &mut self,
+        mut session: IntervalSession,
+        templates: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let mut input = InputController::acquire()
             .map_err(|e| format!("Failed to initialize terminal input: {e}"))?;
 
         let mut status_message: Option<String> = None;
-        let mut confirming_quit = false;
-
-        self.renderer
-            .render(&session, status_message.as_deref(), confirming_quit)
-            .map_err(|e| format!("Render error: {e}"))?;
+        let mut input_mode: Option<InputMode> = None;
+        let mut input_buffer = String::new();
 
         let final_exit_msg = loop {
-            if let Some(completed) = session.tick() {
+            for completed in session.tick() {
                 if completed.is_final {
                     self.audio.play_loop(completed.ringtone.as_deref());
                     status_message = Some(
-                        "Final alarm is looping. Press ESC to stop, W to pause/resume, Q to quit."
+                        "Final alarm is looping. Press 'q' to quit or 'a' to add a new timer."
                             .to_string(),
                     );
                 } else {
@@ -118,28 +121,116 @@ impl TimerApp {
                 }
             }
 
+            let prompt = input_mode.map(|mode| InputPrompt {
+                mode,
+                buffer: input_buffer.as_str(),
+            });
+
             self.renderer
-                .render(&session, status_message.as_deref(), confirming_quit)
+                .render(&session, status_message.as_deref(), prompt)
                 .map_err(|e| format!("Render error: {e}"))?;
 
-            // If all timers are finished and no looping alarm is active, exit cleanly.
-            if session.is_finished() && !self.audio.is_looping() {
+            // Exit cleanly if all timers completed and no looping alarm is active (and not typing).
+            if session.all_finished() && !self.audio.is_looping() && input_mode.is_none() {
                 break Some("All intervals completed.");
             }
 
             let timeout = session.poll_timeout();
             if let Some(action) = input
-                .poll_action(timeout, confirming_quit)
+                .poll_action(timeout, input_mode.is_some())
                 .map_err(|e| format!("Input error: {e}"))?
             {
                 match action {
-                    ControlAction::TogglePause => {
-                        let paused = session.toggle_pause();
-                        status_message = Some(if paused {
-                            "Paused. Press W to resume.".to_string()
-                        } else {
-                            "Resumed.".to_string()
-                        });
+                    ControlAction::MoveDown => session.move_down(),
+                    ControlAction::MoveUp => session.move_up(),
+                    ControlAction::JumpTop => session.jump_top(),
+                    ControlAction::JumpBottom => session.jump_bottom(),
+                    ControlAction::TogglePauseSelected => {
+                        match session.toggle_pause_selected() {
+                            Some((label, true)) => {
+                                status_message = Some(format!("Paused '{label}'."));
+                            }
+                            Some((label, false)) => {
+                                status_message = Some(format!("Resumed '{label}'."));
+                            }
+                            None => {
+                                status_message = Some(
+                                    "Selected timer cannot be paused (queued or done).".to_string(),
+                                );
+                            }
+                        }
+                    }
+                    ControlAction::TogglePauseAll => match session.toggle_pause_all() {
+                        Some(true) => {
+                            status_message = Some("Paused all timers.".to_string());
+                        }
+                        Some(false) => {
+                            status_message = Some("Resumed all timers.".to_string());
+                        }
+                        None => {
+                            status_message = Some("No active timers to pause/resume.".to_string());
+                        }
+                    },
+                    ControlAction::StartAppendInput => {
+                        input_mode = Some(InputMode::Append);
+                        input_buffer.clear();
+                    }
+                    ControlAction::StartChainInput => {
+                        input_mode = Some(InputMode::Chain);
+                        input_buffer.clear();
+                    }
+                    ControlAction::DeleteSelected => {
+                        if let Some(label) = session.delete_selected() {
+                            status_message = Some(format!("Removed '{label}'."));
+                            if session.entries().is_empty() {
+                                self.audio.stop();
+                            }
+                        }
+                    }
+                    ControlAction::InputChar(ch) => {
+                        input_buffer.push(ch);
+                    }
+                    ControlAction::InputBackspace => {
+                        input_buffer.pop();
+                    }
+                    ControlAction::InputCancel => {
+                        input_mode = None;
+                        input_buffer.clear();
+                        status_message = Some("Cancelled.".to_string());
+                    }
+                    ControlAction::InputSubmit => {
+                        if let Some(mode) = input_mode.take() {
+                            let raw = input_buffer.trim().to_string();
+                            input_buffer.clear();
+                            if !raw.is_empty() {
+                                let expanded = self.parser.expand_templates(&raw, templates);
+                                match self.parser.parse_sequence(&expanded) {
+                                    Ok(specs) => {
+                                        let count = specs.len();
+                                        if self.audio.is_looping() {
+                                            self.audio.stop();
+                                        }
+                                        match mode {
+                                            InputMode::Append => {
+                                                session.append_parallel(specs);
+                                                status_message = Some(format!(
+                                                    "Appended {count} parallel timer(s)."
+                                                ));
+                                            }
+                                            InputMode::Chain => {
+                                                session.chain_after_selected(specs);
+                                                status_message = Some(format!(
+                                                    "Chained {count} sequential timer(s)."
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        status_message = Some(format!("Parse error: {e}"));
+                                    }
+                                }
+                            }
+                        }
                     }
                     ControlAction::StopAlarm => {
                         if self.audio.is_looping() {
@@ -147,51 +238,19 @@ impl TimerApp {
                             break Some("Looping alarm stopped.");
                         }
                     }
-                    ControlAction::ForceQuit => {
+                    ControlAction::Quit => {
                         self.audio.stop();
-                        break Some("Force quit.");
-                    }
-                    ControlAction::RequestInterrupt => {
-                        confirming_quit = true;
-                    }
-                    ControlAction::ConfirmYes => {
-                        self.audio.stop();
-                        break Some("Interrupted.");
-                    }
-                    ControlAction::ConfirmNo => {
-                        confirming_quit = false;
-                        status_message = Some("Termination cancelled.".to_string());
+                        break Some("Quit.");
                     }
                 }
             }
         };
 
-        // Drop raw mode before printing final message.
         drop(input);
         self.renderer
             .finish(final_exit_msg)
             .map_err(|e| format!("Cleanup error: {e}"))?;
 
         Ok(())
-    }
-
-    fn print_usage() {
-        println!(
-            "Usage:\n\
-             \x20 timer <duration>'<label>'[<ringtone>]; ...\n\
-             \x20 timer --save-template <name> <sequence>\n\
-             \x20 timer -l | --list\n\
-             \x20 timer {{template_name}}\n\n\
-             Examples:\n\
-             \x20 timer 1h20m'X'[bowl]\n\
-             \x20 timer \"1h20m'X'[bowl]; 5m'Y'[bell]\"\n\
-             \x20 timer --save-template meditation \"10s'Ready'[bowl]; 30m'Session'[tingle]\"\n\
-             \x20 timer {{meditation}}\n\n\
-             Controls:\n\
-             \x20 W           Pause / Resume\n\
-             \x20 Esc         Stop looping final alarm\n\
-             \x20 Q           Force quit\n\
-             \x20 Ctrl+C Y/N  Prompt to terminate"
-        );
     }
 }

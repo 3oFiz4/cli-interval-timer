@@ -15,11 +15,11 @@ A fast, lightweight Command Line interval timer rebuilt in **Rust** with an obje
 # Single timer called 'X' for 1 hour 20 minutes with the 'bowl' alarm from ringtone/
 timer 1h20m'X'[bowl]
 
-# Sequential intervals (quote the string in PowerShell/bash so ';' isn't treated as a shell separator)
-timer "1h20m'X'[bowl]; 5m'Y'[bell]"
+# Sequential intervals chained with '-'
+timer 1h20m'X'[bowl] - 5m'Y'[bell]
 
 # Save an interval sequence as a reusable template in template.json
-timer --save-template "test" "1h20m'X'[bowl]"
+timer --save-template "test" 1h20m'X'[bowl] - 5m'Y'[bell]
 
 # List all saved templates
 timer -l
