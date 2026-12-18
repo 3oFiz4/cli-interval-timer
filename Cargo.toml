@@ -1,0 +1,23 @@
+[package]
+name = "cli-interval-timer"
+version = "1.0.0"
+edition = "2021"
+description = "A high-performance, object-oriented CLI interval timer written in Rust."
+
+[[bin]]
+name = "timer"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4"
+crossterm = "0.28"
+rodio = { version = "0.19", default-features = false, features = ["wav", "symphonia-mp3"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
