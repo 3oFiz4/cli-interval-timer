@@ -198,6 +198,7 @@ impl TimerEntry {
 /// Event emitted when an interval completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedInterval {
+    pub label: String,
     pub ringtone: Option<String>,
     pub is_final: bool,
 }
@@ -407,11 +408,15 @@ impl IntervalSession {
     /// predecessor just finished.
     pub fn tick(&mut self) -> Vec<CompletedInterval> {
         let now = Instant::now();
-        let mut newly_done: Vec<(u64, Option<String>)> = Vec::new();
+        let mut newly_done: Vec<(u64, String, Option<String>)> = Vec::new();
 
         for entry in &mut self.entries {
             if entry.sync_tick(now) {
-                newly_done.push((entry.id(), entry.ringtone().map(ToOwned::to_owned)));
+                newly_done.push((
+                    entry.id(),
+                    entry.label().to_string(),
+                    entry.ringtone().map(ToOwned::to_owned),
+                ));
             }
         }
 
@@ -420,7 +425,7 @@ impl IntervalSession {
         }
 
         // Start any queued timers whose predecessor just completed.
-        for (done_id, _) in &newly_done {
+        for (done_id, _, _) in &newly_done {
             for entry in &mut self.entries {
                 if entry.is_queued() && entry.depends_on() == Some(*done_id) {
                     entry.start(now);
@@ -433,7 +438,8 @@ impl IntervalSession {
         newly_done
             .into_iter()
             .enumerate()
-            .map(|(i, (_, ringtone))| CompletedInterval {
+            .map(|(i, (_, label, ringtone))| CompletedInterval {
+                label,
                 ringtone,
                 is_final: all_done && i + 1 == total_done,
             })
@@ -548,6 +554,7 @@ mod tests {
         ]);
         let completed = session.tick();
         assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].label, "Instant");
         assert_eq!(completed[0].ringtone.as_deref(), Some("bowl"));
         assert!(!completed[0].is_final);
         assert!(session.entries()[0].is_done());

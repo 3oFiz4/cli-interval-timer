@@ -1,16 +1,18 @@
 use crate::audio::AlarmPlayer;
 use crate::input::{ControlAction, InputController};
+use crate::notify::Notifier;
 use crate::parser::TimerParser;
 use crate::template::TemplateStorage;
 use crate::timer::IntervalSession;
 use crate::ui::{InputMode, InputPrompt, Renderer};
 use std::collections::BTreeMap;
 
-/// Top-level application object composing storage, parser, audio player, and renderer.
+/// Top-level application object composing storage, parser, audio player, notifier, and renderer.
 pub struct TimerApp {
     storage: Box<dyn TemplateStorage>,
     parser: TimerParser,
     audio: Box<dyn AlarmPlayer>,
+    notifier: Box<dyn Notifier>,
     renderer: Box<dyn Renderer>,
 }
 
@@ -19,12 +21,14 @@ impl TimerApp {
         storage: Box<dyn TemplateStorage>,
         parser: TimerParser,
         audio: Box<dyn AlarmPlayer>,
+        notifier: Box<dyn Notifier>,
         renderer: Box<dyn Renderer>,
     ) -> Self {
         Self {
             storage,
             parser,
             audio,
+            notifier,
             renderer,
         }
     }
@@ -110,6 +114,11 @@ impl TimerApp {
 
         let final_exit_msg = loop {
             for completed in session.tick() {
+                self.notifier.notify_interval_complete(
+                    &completed.label,
+                    completed.is_final,
+                    completed.ringtone.is_some(),
+                );
                 if completed.is_final {
                     self.audio.play_loop(completed.ringtone.as_deref());
                     status_message = Some(
